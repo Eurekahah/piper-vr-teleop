@@ -1,0 +1,20 @@
+[project]
+name = "piper-teleop"
+version = "0.1.0"
+description = "Single-controller Quest WebXR teleoperation for AgileX PiperX"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "aiohttp", "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm.git@d90e234ba8e408cfa964b38aa9120b3131fc9f85"]
+[project.optional-dependencies]
+camera = ["pyrealsense2", "h5py"]
+test = ["pytest"]
+[project.scripts]
+piper-teleop = "piper_teleop.__main__:main"
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools.package-data]
+piper_teleop = ["*.html"]
+
+[tool.setuptools.packages.find]
+include = ["piper_teleop*"]

@@ -1,0 +1,38 @@
+<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiperX Teleop</title>
+<style>body{background:#14202a;color:white;font:20px system-ui;margin:40px}button{font:inherit;padding:16px}pre{white-space:pre-wrap}</style>
+<h1>PiperX Teleop</h1><button id="start">Enter Passthrough</button><pre id="status">Connecting...</pre>
+<script>
+const statusEl=document.querySelector('#status');
+const ws=new WebSocket('ws://'+location.host+'/ws');
+ws.onopen=()=>statusEl.textContent='Connected. Enter Passthrough, release Grip, point toward robot +X, press stick, then hold Grip. Triple-click Grip to return home; press Grip again to cancel. Trigger controls gripper independently. Grip + stick toggles grasp hold.';
+ws.onclose=()=>statusEl.textContent='Disconnected. Reload to reconnect.';
+ws.onmessage=e=>statusEl.textContent=e.data;
+document.querySelector('#start').onclick=async()=>{
+try{
+const session=await navigator.xr.requestSession('immersive-ar');
+const canvas=document.createElement('canvas');
+const gl=canvas.getContext('webgl',{xrCompatible:true,alpha:true});
+await gl.makeXRCompatible();
+session.updateRenderState({baseLayer:new XRWebGLLayer(session,gl,{alpha:true})});
+const space=await session.requestReferenceSpace('local');
+space.addEventListener('reset',()=>{if(ws.readyState===1)ws.send(JSON.stringify({lost:true}));});
+session.addEventListener('end',()=>{if(ws.readyState===1)ws.send(JSON.stringify({lost:true}));});
+function tick(t,frame){
+session.requestAnimationFrame(tick);
+const layer=session.renderState.baseLayer;
+gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+const hand=[...session.inputSources].find(s=>s.handedness==='right'&&s.gripSpace);
+const pose=hand&&frame.getPose(hand.gripSpace,space);
+if(ws.readyState!==1||ws.bufferedAmount>4096)return;
+if(!pose||!hand.gamepad||pose.emulatedPosition){ws.send(JSON.stringify({lost:true}));return;}
+const p=pose.transform.position,q=pose.transform.orientation,b=hand.gamepad.buttons;
+const ray=frame.getPose(hand.targetRaySpace,space);
+if(!ray){ws.send(JSON.stringify({lost:true}));return;}
+const m=ray.transform.matrix;
+ws.send(JSON.stringify({position:[p.x,p.y,p.z],rotation:[q.x,q.y,q.z,q.w],forward:[-m[8],-m[9],-m[10]],stick:!!b[3]?.pressed,axis:hand.gamepad.axes[3]||0,grip:!!b[1]?.pressed,trigger:b[0]?.value||0,a:!!b[4]?.pressed,b:!!b[5]?.pressed}));
+}
+session.requestAnimationFrame(tick);
+}catch(e){statusEl.textContent=String(e);}
+};
+</script></html>
