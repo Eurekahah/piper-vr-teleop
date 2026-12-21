@@ -1,8 +1,8 @@
 import time
 
 import numpy as np
-from scipy.optimize import least_squares
-from scipy.spatial.transform import Rotation
+
+from .servo import JointServo
 
 
 class FeedbackUnavailable(RuntimeError):
@@ -52,6 +52,7 @@ class PiperRobot:
         self.gripper = self.arm.init_effector(self.arm.OPTIONS.EFFECTOR.AGX_GRIPPER)
         self.arm.connect()
         self.armed = False
+        self.servo = JointServo(self.arm.fk, self.limits)
 
     def read(self):
         pose = self.arm.get_flange_pose()
@@ -64,7 +65,11 @@ class PiperRobot:
         for name, message in feedback.items():
             if message is None:
                 missing.append(f"{name}: missing")
-            elif not -0.01 <= now - message.timestamp < 0.25:
+            elif (
+                not -0.01
+                <= now - message.timestamp
+                < (0.05 if name in ("joints", "flange") else 0.25)
+            ):
                 missing.append(f"{name}: age={now - message.timestamp:.3f}s")
         if missing:
             raise FeedbackUnavailable("CAN feedback unavailable: " + ", ".join(missing))
@@ -86,62 +91,19 @@ class PiperRobot:
             time.sleep(0.05)
         self.armed = True
 
-    def check_reachable(self, pose):
-        """Local bounded IK check using official PiperX forward kinematics."""
-        target_rotation = Rotation.from_euler("xyz", pose[3:])
-
-        def residual(q):
-            fk = np.asarray(self.arm.fk(q.tolist()))
-            return np.r_[
-                fk[:3] - pose[:3],
-                0.15
-                * (
-                    target_rotation * Rotation.from_euler("xyz", fk[3:]).inv()
-                ).as_rotvec(),
-            ]
-
-        lower, upper = self.limits.T
-        seed = np.clip(self.joints, lower, upper)
-        result = least_squares(
-            residual,
-            seed,
-            bounds=(lower, upper),
-            max_nfev=25,
-            ftol=1e-5,
-            xtol=1e-5,
-            gtol=1e-6,
-        )
-        error = residual(result.x)
-        if (
-            np.linalg.norm(error[:3]) > 0.001
-            or np.linalg.norm(error[3:]) > 0.15 * 0.015
-        ):
-            raise ValueError(
-                "Target outside local IK limits. Release Grip and reposition."
-            )
-        if np.max(np.abs(result.x - self.joints)) > 0.25:
-            raise ValueError("IK joint change too large. Release Grip and reposition.")
-
-    def command(self, pose, width):
-        self.check_reachable(pose)
+    def publish(self, dt, *, expires, pose=None, home=None):
         if not self.armed:
             self.arm_control()
-        self.arm.move_p(pose.tolist())
+            # Enabling can block. Re-read VR and joint feedback on the next tick.
+            return False
+        joints = self.servo.step(self.joints, dt, pose=pose, home=home)
+        if time.monotonic() >= expires:
+            raise ValueError("Stale servo tick. Release Grip and retry.")
+        self.arm.move_js(joints.tolist())
+        return True
 
     def command_gripper(self, width, force):
         self.gripper.move_gripper_m(float(width), force=float(force))
-
-    def command_joints(self, joints):
-        if not np.isfinite(joints).all():
-            raise ValueError("Invalid home joint target")
-        # A measured joint just outside its preset limit may only move inward.
-        lower = np.minimum(self.limits[:, 0], self.joints)
-        upper = np.maximum(self.limits[:, 1], self.joints)
-        if np.any(joints < lower) or np.any(joints > upper):
-            raise ValueError("Home step exceeds joint limits")
-        if not self.armed:
-            self.arm_control()
-        self.arm.move_j(joints.tolist())
 
     def close(self):
         self.arm.disconnect()

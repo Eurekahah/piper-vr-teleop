@@ -24,6 +24,7 @@ class Controller:
         self.basis = None
         self.stick_down = False
         self.next_scale = 0.0
+        self.input_paused = False
         self.message = "Release Grip, point controller toward robot +X and press stick"
 
     def reject(self, message):
@@ -46,19 +47,38 @@ class Controller:
         self.anchor = None
 
     def step(self, frame, actual, width, dt):
-        if frame is None or time.monotonic() - frame["received"] > 0.15:
-            self.anchor = None
-            self.ready = False
-            self.target = None
-            self.basis = None
-            self.stick_down = False
-            self.message = "Tracking lost. Recalibrate heading."
+        age = (
+            time.monotonic() - frame["received"] if frame is not None else float("inf")
+        )
+        if frame is None or age > 0.15 or frame.get("lost"):
+            self.input_paused = True
+            if frame is None or age > 1.0:
+                self.basis = None
+                self.stick_down = False
+                reason = (
+                    "Waiting for valid VR pose. Enter Passthrough and calibrate heading."
+                    if frame is None
+                    else "VR tracking absent for 1 s. Recalibrate heading."
+                )
+            else:
+                reason = frame.get("reason", f"VR frame timeout ({age * 1000:.0f} ms)")
+                reason += ". Release Grip to resume."
+            self.reject(reason)
             return None
         if frame["a"] and frame["b"]:
             self.stopped = True
         if self.stopped:
             self.message = "Stopped. Restart required."
             return None
+        if self.input_paused:
+            if frame["grip"]:
+                return None
+            self.input_paused = False
+            self.message = (
+                "VR recovered. Hold Grip to resume."
+                if self.basis is not None
+                else "Recalibrate heading."
+            )
         stick = frame.get("stick", False)
         rising = stick and not self.stick_down
         self.stick_down = stick
@@ -110,5 +130,13 @@ class Controller:
         self.target[3:] = (
             Rotation.from_rotvec(limited((goal_r * prev.inv()).as_rotvec(), 0.35 * dt))
             * prev
+        ).as_euler("xyz")
+        measured_r = Rotation.from_euler("xyz", actual[3:])
+        desired_r = Rotation.from_euler("xyz", self.target[3:])
+        self.target[3:] = (
+            Rotation.from_rotvec(
+                limited((desired_r * measured_r.inv()).as_rotvec(), 0.12)
+            )
+            * measured_r
         ).as_euler("xyz")
         return self.target.copy(), width

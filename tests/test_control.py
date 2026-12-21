@@ -41,3 +41,25 @@ def test_calibrate_and_clutch():
     np.testing.assert_allclose(target[1:3], pose[1:3])
     assert c.step(None, pose, 0, 0.01) is None
     assert c.basis is None
+
+
+def test_brief_tracking_loss_requires_release_but_preserves_heading():
+    c = Controller([-1] * 3, [1] * 3)
+    c.basis = np.eye(3)
+    c.ready = True
+    pose = np.array([0.2, 0, 0.3, 0, 0, 0])
+    f = frame()
+    f["grip"] = True
+    assert c.step(f, pose, 0, 0.005) is not None
+    lost = dict(f, lost=True, reason="grip pose missing")
+    assert c.step(lost, pose, 0, 0.005) is None
+    assert c.basis is not None
+    assert c.step(f, pose, 0, 0.005) is None
+    f["grip"] = False
+    c.step(f, pose, 0, 0.005)
+    f["grip"] = True
+    target, _ = c.step(f, pose, 0, 0.005)
+    np.testing.assert_allclose(target, pose)
+    f["received"] -= 2
+    assert c.step(f, pose, 0, 0.005) is None
+    assert c.basis is None

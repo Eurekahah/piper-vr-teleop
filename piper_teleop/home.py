@@ -48,7 +48,7 @@ class HomeReturn:
             if np.max(np.abs(delta)) < 0.008:
                 self.reset()
                 return None, True, "Home complete. Release then hold Grip."
-            # Cap lead over measured joints and use ordinary move_j trajectory mode.
+            # Incremental target for the simulated arm. Hardware uses the joint servo.
             step = np.clip(delta, -0.25 * dt, 0.25 * dt)
             return joints + step, True, "Returning home"
         if not self.ready:

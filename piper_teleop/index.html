@@ -1,38 +1,104 @@
 <!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiperX Teleop</title>
-<style>body{background:#14202a;color:white;font:20px system-ui;margin:40px}button{font:inherit;padding:16px}pre{white-space:pre-wrap}</style>
-<h1>PiperX Teleop</h1><button id="start">Enter Passthrough</button><pre id="status">Connecting...</pre>
+<style>body{background:#14202a;color:white;font:20px system-ui;margin:40px}button,select{font:inherit;padding:12px}pre{white-space:pre-wrap}</style>
+<h1>PiperX Teleop</h1>
+<label>Transport <select id="transport"><option value="auto">Auto (Wi-Fi UDP / USB WebSocket)</option><option value="rtc">WebRTC UDP</option><option value="ws">WebSocket</option></select></label>
+<button id="start">Enter Passthrough</button>
+<pre id="status">Enter Passthrough to connect.</pre>
 <script>
 const statusEl=document.querySelector('#status');
-const ws=new WebSocket('ws://'+location.host+'/ws');
-ws.onopen=()=>statusEl.textContent='Connected. Enter Passthrough, release Grip, point toward robot +X, press stick, then hold Grip. Triple-click Grip to return home; press Grip again to cancel. Trigger controls gripper independently. Grip + stick toggles grasp hold.';
-ws.onclose=()=>statusEl.textContent='Disconnected. Reload to reconnect.';
-ws.onmessage=e=>statusEl.textContent=e.data;
-document.querySelector('#start').onclick=async()=>{
-try{
-const session=await navigator.xr.requestSession('immersive-ar');
-const canvas=document.createElement('canvas');
-const gl=canvas.getContext('webgl',{xrCompatible:true,alpha:true});
-await gl.makeXRCompatible();
-session.updateRenderState({baseLayer:new XRWebGLLayer(session,gl,{alpha:true})});
-const space=await session.requestReferenceSpace('local');
-space.addEventListener('reset',()=>{if(ws.readyState===1)ws.send(JSON.stringify({lost:true}));});
-session.addEventListener('end',()=>{if(ws.readyState===1)ws.send(JSON.stringify({lost:true}));});
-function tick(t,frame){
-session.requestAnimationFrame(tick);
-const layer=session.renderState.baseLayer;
-gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
-gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-const hand=[...session.inputSources].find(s=>s.handedness==='right'&&s.gripSpace);
-const pose=hand&&frame.getPose(hand.gripSpace,space);
-if(ws.readyState!==1||ws.bufferedAmount>4096)return;
-if(!pose||!hand.gamepad||pose.emulatedPosition){ws.send(JSON.stringify({lost:true}));return;}
-const p=pose.transform.position,q=pose.transform.orientation,b=hand.gamepad.buttons;
-const ray=frame.getPose(hand.targetRaySpace,space);
-if(!ray){ws.send(JSON.stringify({lost:true}));return;}
-const m=ray.transform.matrix;
-ws.send(JSON.stringify({position:[p.x,p.y,p.z],rotation:[q.x,q.y,q.z,q.w],forward:[-m[8],-m[9],-m[10]],stick:!!b[3]?.pressed,axis:hand.gamepad.axes[3]||0,grip:!!b[1]?.pressed,trigger:b[0]?.value||0,a:!!b[4]?.pressed,b:!!b[5]?.pressed}));
+const start=document.querySelector('#start');
+let link=null, peer=null, credit=null, sequence=0, reference=0, session=null;
+function ready(){return link&&(link.readyState===1||link.readyState==='open');}
+function incoming(e){
+    try{
+        const msg=JSON.parse(e.data);
+        if(typeof msg.credit==='number'){
+            if(credit===null||msg.credit>credit)credit=msg.credit;
+            return;
+        }
+    }catch{}
+    statusEl.textContent=e.data;
 }
-session.requestAnimationFrame(tick);
-}catch(e){statusEl.textContent=String(e);}
+function configure(channel,label){
+    link=channel;
+    channel.onopen=()=>statusEl.textContent=label+' connected. Release Grip and press stick to calibrate.';
+    channel.onmessage=incoming;
+    channel.onerror=()=>statusEl.textContent=label+' connection error.';
+    channel.onclose=()=>{credit=null;statusEl.textContent=label+' disconnected. Exit and re-enter Passthrough.';};
+}
+async function connect(){
+    credit=null; sequence=0;
+    const mode=document.querySelector('#transport').value;
+    const useRTC=mode==='rtc'||(mode==='auto'&&location.protocol==='https:');
+    if(!useRTC){
+        configure(new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws'),'WebSocket');
+        return;
+    }
+    statusEl.textContent='Connecting WebRTC UDP...';
+    peer=new RTCPeerConnection({iceServers:[]});
+    configure(peer.createDataChannel('teleop',{ordered:false,maxRetransmits:0}),'WebRTC UDP');
+    const pc=peer;
+    await pc.setLocalDescription(await pc.createOffer());
+    if(pc.iceGatheringState!=='complete'){
+        await new Promise((resolve,reject)=>{
+            const timer=setTimeout(()=>{pc.removeEventListener('icegatheringstatechange',changed);reject(new Error('ICE gathering timeout'));},8000);
+            function changed(){if(pc.iceGatheringState==='complete'){clearTimeout(timer);pc.removeEventListener('icegatheringstatechange',changed);resolve();}}
+            pc.addEventListener('icegatheringstatechange',changed);changed();
+        });
+    }
+    const response=await fetch('/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pc.localDescription)});
+    if(!response.ok)throw new Error('WebRTC signaling failed: '+response.status);
+    await pc.setRemoteDescription(await response.json());
+    await new Promise((resolve,reject)=>{
+        if(link.readyState==='open'){resolve();return;}
+        const timer=setTimeout(()=>reject(new Error('WebRTC UDP connection timeout')),12000);
+        link.addEventListener('open',()=>{clearTimeout(timer);resolve();},{once:true});
+    });
+}
+function sendSample(sample){
+    if(!ready()||credit===null||link.bufferedAmount>0)return;
+    link.send(JSON.stringify({...sample,credit,seq:++sequence,xrReference:reference}));
+}
+function disconnect(){
+    if(link)link.close();
+    if(peer)peer.close();
+    link=null;peer=null;credit=null;
+}
+start.onclick=async()=>{
+    start.disabled=true;
+    try{
+        session=await navigator.xr.requestSession('immersive-ar');
+        session.addEventListener('end',()=>{disconnect();session=null;start.disabled=false;});
+        const canvas=document.createElement('canvas');
+        const gl=canvas.getContext('webgl',{xrCompatible:true,alpha:true});
+        await gl.makeXRCompatible();
+        session.updateRenderState({baseLayer:new XRWebGLLayer(session,gl,{alpha:true})});
+        const space=await session.requestReferenceSpace('local');
+        space.addEventListener('reset',()=>{reference++;sendSample({lost:true,reset:true,reason:'XR reference reset'});});
+        const active=session;
+        function tick(t,frame){
+            active.requestAnimationFrame(tick);
+            const layer=active.renderState.baseLayer;
+            gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+            gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+            if(!ready()||credit===null||link.bufferedAmount>0)return;
+            const hand=[...active.inputSources].find(s=>s.handedness==='right'&&s.gripSpace);
+            const pose=hand&&frame.getPose(hand.gripSpace,space);
+            if(!pose||!hand.gamepad||pose.emulatedPosition){
+                sendSample({lost:true,reason:!hand?'right controller missing':!pose?'grip pose missing':pose.emulatedPosition?'emulated controller position':'gamepad missing'});return;
+            }
+            const p=pose.transform.position,q=pose.transform.orientation,b=hand.gamepad.buttons;
+            const ray=frame.getPose(hand.targetRaySpace,space);
+            const m=(ray||pose).transform.matrix;
+            sendSample({position:[p.x,p.y,p.z],rotation:[q.x,q.y,q.z,q.w],forward:[-m[8],-m[9],-m[10]],stick:!!b[3]?.pressed,axis:hand.gamepad.axes[3]||0,grip:!!b[1]?.pressed,trigger:b[0]?.value||0,a:!!b[4]?.pressed,b:!!b[5]?.pressed});
+        }
+        active.requestAnimationFrame(tick);
+        await connect();
+    }catch(e){
+        disconnect();
+        if(session)await session.end().catch(()=>{});
+        start.disabled=false;
+        statusEl.textContent=String(e);
+    }
 };
 </script></html>

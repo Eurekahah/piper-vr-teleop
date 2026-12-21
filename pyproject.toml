@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Single-controller Quest WebXR teleoperation for AgileX PiperX"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "aiohttp", "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm.git@d90e234ba8e408cfa964b38aa9120b3131fc9f85"]
+dependencies = ["numpy", "scipy", "aiohttp", "aiortc>=1.10,<2", "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm.git@d90e234ba8e408cfa964b38aa9120b3131fc9f85"]
 [project.optional-dependencies]
 camera = ["pyrealsense2", "h5py"]
 test = ["pytest"]
